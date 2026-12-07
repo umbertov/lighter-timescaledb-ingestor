@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use color_eyre::eyre::Result;
+use diesel::OptionalExtension;
 use diesel::prelude::*;
 use diesel::r2d2::{ConnectionManager, Pool};
 use funding::PerpMarket;
@@ -23,6 +24,25 @@ pub fn upsert_symbol(
     conn: &mut PgConnection,
 ) -> Result<i32> {
     use crate::schema::symbols::dsl::{id, lighter_market_id, market_type, name, symbols};
+
+    // Lighter can reissue a market under a new market ID while the display
+    // name and the market type stay the same. The unique index on
+    // (market_type, name) then rejects the new row. Update the existing row in
+    // place instead, so the local ID and the historical trades keep pointing
+    // at it. A rename, where the market ID stays and the name changes, still
+    // goes through the insert branch below.
+    let existing = symbols
+        .filter(market_type.eq(market_type_value))
+        .filter(name.eq(symbol_name))
+        .select(id)
+        .first::<i32>(conn)
+        .optional()?;
+    if let Some(existing_id) = existing {
+        diesel::update(symbols.filter(id.eq(existing_id)))
+            .set(lighter_market_id.eq(market_id))
+            .execute(conn)?;
+        return Ok(existing_id);
+    }
 
     let record = NewSymbol {
         name: symbol_name,
