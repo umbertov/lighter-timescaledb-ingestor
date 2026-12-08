@@ -140,11 +140,11 @@ async fn main() -> Result<()> {
     let mut conn = lighter_timescaledb_rs::establish_postgres_connection(&database_url)
         .wrap_err("connecting to postgres")?;
 
-    sync_symbols(&args.api_url, &mut conn).await?;
+    let active_market_ids = sync_symbols(&args.api_url, &mut conn).await?;
 
     let symbol_cache =
         lighter_timescaledb_rs::load_symbol_cache(&mut conn).wrap_err("loading symbol cache")?;
-    let market_ids: Vec<i32> = symbol_cache.keys().copied().collect();
+    let market_ids: Vec<i32> = active_market_ids;
     info!("loaded {} markets for WS ingestion", market_ids.len());
 
     let perp_markets =
@@ -193,7 +193,7 @@ async fn main() -> Result<()> {
 
 /// Fetches every market from `/api/v1/orderBooks` and upserts it into the
 /// `symbols` table, keyed by Lighter's own `market_id`.
-async fn sync_symbols(api_url: &str, conn: &mut PgConnection) -> Result<()> {
+async fn sync_symbols(api_url: &str, conn: &mut PgConnection) -> Result<Vec<i32>> {
     let http = reqwest::Client::new();
     let resp: OrderBooksResponse = http
         .get(format!("{api_url}/api/v1/orderBooks"))
@@ -239,5 +239,13 @@ async fn sync_symbols(api_url: &str, conn: &mut PgConnection) -> Result<()> {
     })?;
 
     info!("synced {} markets from {api_url}", resp.order_books.len());
-    Ok(())
+    // The orderBooks endpoint lists only the markets that are live now. Use
+    // its market ids for the WS subscriptions, not every row in the symbols
+    // table, so a delisted market that is still in the database is not
+    // resubscribed on every reconnect.
+    Ok(resp
+        .order_books
+        .iter()
+        .map(|market| market.market_id)
+        .collect())
 }
