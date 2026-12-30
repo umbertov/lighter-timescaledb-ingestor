@@ -147,8 +147,7 @@ fn ceil_hour(time: DateTime<Utc>) -> DateTime<Utc> {
 
 /// Polls settled funding for every perp market, forever.
 ///
-/// Any error stops the poller, so the caller exits the process. The process
-/// restarts through the container restart policy.
+/// Retry a failed HTTP request on the next pass. Database errors and invalid data stop the task.
 pub async fn run_funding_poller(
     api_url: String,
     markets: Vec<PerpMarket>,
@@ -159,12 +158,30 @@ pub async fn run_funding_poller(
     if markets.is_empty() {
         bail!("no perp markets to poll for funding");
     }
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()?;
     loop {
+        let mut completed = 0;
         for market in &markets {
-            poll_market(&http, &api_url, &pool, market, backfill_start).await?;
+            if let Err(err) = poll_market(&http, &api_url, &pool, market, backfill_start).await {
+                let Some(request) = err.downcast_ref::<reqwest::Error>() else {
+                    return Err(err);
+                };
+                if !request.is_timeout()
+                    && !request.is_connect()
+                    && !request
+                        .status()
+                        .is_some_and(|s| s.is_server_error() || s.as_u16() == 429)
+                {
+                    return Err(err);
+                }
+                tracing::error!(market = %market.name, error = ?err, "Funding request failed. The next pass will retry.");
+                break;
+            }
+            completed += 1;
         }
-        info!("polled settled funding for {} perp markets", markets.len());
+        info!(completed, total = markets.len(), "Funding pass ended");
         tokio::time::sleep(poll_interval).await;
     }
 }

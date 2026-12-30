@@ -51,9 +51,7 @@ Each `funding_rates` row holds one settlement: `time` is the settlement time, `r
 
 The poller waits 1.1 seconds after each request. This keeps a Standard account under its 60 requests per minute REST limit. The API returns at most 750 rows per call, and the poller pages through a full page.
 
-A failed request, a malformed response, or a database error stops the poller and exits the process. Docker Compose restarts the service because the `ingestor` service sets `restart: unless-stopped`.
-
-This fail-fast behavior is deliberate. The poller does not retry in the process. The exit also stops the WebSocket ingestion until the container restarts. After the restart, the poller continues after the newest stored settlement of each market, so the restart does not lose or duplicate rows. Check the container restart count to find repeated poller failures.
+A connection failure, a timeout, or a server error ends the current pass. A rate limit also ends the pass. The next pass starts after the configured delay. The WebSocket feeds stay active. Invalid data and database errors stop the collector. The service manager then restarts it.
 
 Query the newest stored settlement for one market:
 
@@ -67,9 +65,11 @@ Each `orderbook_messages` row stores the nonce after the message in `sequence`. 
 
 In one connection, the `begin_nonce` of a delta equals the `sequence` of the previous row of the same symbol. Each connection starts with a `snapshot` row. If a delta row has a `begin_nonce` that differs from the previous `sequence`, a delta is missing.
 
-The ingestor keeps an in-memory book for each market. A connect snapshot sets the book. Each delta updates it after the nonce check: a level with size zero, in any form such as `0` or `0.0000`, removes the price level, and any other size replaces it. Prices and sizes stay exact decimal strings. A reconnect discards all books.
+The ingestor keeps an in-memory book for each market. A connect snapshot sets the book. Each delta updates it after the nonce check: a level with size zero, in any form such as `0` or `0.0000`, removes the price level, and any other size replaces it. Prices and sizes stay exact decimal strings. A reconnect discards only the books on that socket.
 
-A subscription can stay silent: Lighter sends no book and no error for that market, and its trades can still arrive. Every 60 seconds, the ingestor logs a warning with the subscribed market IDs that have no book, then unsubscribes and subscribes again only those markets. The new subscription sends a complete book. A market that stays silent gets this warning every 60 seconds. The ingestor logs each WebSocket frame with an `error` field at error level, because Lighter error frames need not have a `type`.
+Each socket serves up to 32 markets. Each market needs two replies, one for its book and one for trades. Each socket waits for replies after four open requests. The collector checks for a missing reply after 15 seconds. A missing reply, a server error, or a gap restarts that socket. A socket also restarts after 70 seconds without a frame. The delay between retries starts at 5 seconds and doubles up to 90 seconds.
+
+Some new spot markets return an empty book with zero nonces and no exchange time. The collector keeps that book in memory. It stores the first update as a snapshot at the exchange time. A nonempty book without a time fails the check.
 
 Every `LIGHTER_ORDERBOOK_SNAPSHOT_INTERVAL_SECS` seconds, the ingestor writes a `snapshot` row for each market from that book. The row has the `sequence` of the last delta and `NULL` in `begin_nonce`. It equals the book after that delta. Bids are in descending price order, asks in ascending price order. The row `time` is the source timestamp of the last applied Lighter message, just like its `sequence`; writing a periodic snapshot does not refresh source age. Equal source timestamps are allowed. A delta with a source timestamp earlier than the current book fails before mutation and triggers reconnection. To rebuild a book, start from a snapshot, then apply subsequent rows in `(time, id)` order and verify the delta nonce chain. A snapshot replaces the book. Historical periodic rows written by older versions used local write time and do not satisfy this time-order contract; retain them as historical evidence and anchor new live readers after the corrected collector starts.
 

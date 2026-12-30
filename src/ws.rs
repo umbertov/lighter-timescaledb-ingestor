@@ -1,14 +1,5 @@
-//! `order_book/{market_id}` and `trade/{market_id}` WS ingestion.
-//!
-//! One connection subscribes to every market's `order_book` and `trade`
-//! channels (168 subscriptions for 84 markets today -- no documented
-//! per-connection subscription limit, and sharding across connections
-//! later only needs a different `market_ids` slice). On any order-book
-//! nonce gap, [`run_ws_ingestion`] returns an error: the caller
-//! reconnects and resubscribes everything, the same coarse-grained
-//! "kill the connection and restart" recovery
-//! `bybit-timescaledb-ingestor`'s `crawler_thread` uses, rather than an
-//! in-stream resync.
+//! Each socket tracks a small group of markets. Check both channels before
+//! the session reports full coverage. A gap restarts only that group.
 use crate::book::Book;
 use crate::models::{OrderbookMessageRow, TradeRow};
 use crate::{insert_orderbook_messages, insert_trades};
@@ -20,9 +11,10 @@ use futures::{SinkExt, StreamExt};
 use lighter_rs_types::orderbook::{OrderBookSideLevels, OrderBookWsMessage};
 use lighter_rs_types::trade::Trade;
 use lighter_rs_types::trade_ws::TradeWsMessage;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
@@ -39,12 +31,61 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 /// client-initiated WS ping frame well under that window keeps the
 /// proxy's read timer from firing.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-/// The server sends a complete book on each `order_book` subscription, but a
-/// subscription can stay silent without an error: on 2026-11-03 one market of
-/// 90 got no book for 68 minutes after a reconnect while its trades arrived.
-/// A reconnect does not always help (another market stayed silent across
-/// several), so each interval resubscribes only the markets without a book.
-const BOOK_RESUBSCRIBE_INTERVAL: Duration = Duration::from_secs(60);
+pub const SUBSCRIBE_SPACING: Duration = Duration::from_millis(320);
+const ACK_LIMIT: Duration = Duration::from_secs(15);
+const MAX_PENDING: usize = 4;
+const IDLE_LIMIT: Duration = Duration::from_secs(70);
+
+struct Subscriptions {
+    todo: VecDeque<String>,
+    pending: HashMap<String, Instant>,
+}
+
+impl Subscriptions {
+    fn new(ids: &[i32]) -> Self {
+        Self {
+            todo: ids
+                .iter()
+                .flat_map(|id| [format!("order_book/{id}"), format!("trade/{id}")])
+                .collect(),
+            pending: HashMap::new(),
+        }
+    }
+
+    fn next(&mut self, now: Instant) -> Result<Option<String>> {
+        if let Some((channel, _)) = self
+            .pending
+            .iter()
+            .find(|(_, time)| now.duration_since(**time) >= ACK_LIMIT)
+        {
+            return Err(eyre!("No subscription reply for {channel}"));
+        }
+        if self.pending.len() >= MAX_PENDING {
+            return Ok(None);
+        }
+        let Some(channel) = self.todo.pop_front() else {
+            return Ok(None);
+        };
+        self.pending.insert(channel.clone(), now);
+        Ok(Some(channel))
+    }
+
+    fn acknowledge(&mut self, kind: &str, channel: &str) -> Result<()> {
+        let (prefix, id) = channel
+            .split_once(':')
+            .ok_or_else(|| eyre!("Invalid channel {channel}"))?;
+        if kind != prefix || self.pending.remove(&format!("{prefix}/{id}")).is_none() {
+            return Err(eyre!(
+                "Unexpected subscription reply for {kind} on {channel}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn complete(&self) -> bool {
+        self.todo.is_empty() && self.pending.is_empty()
+    }
+}
 
 pub enum WriteMsg {
     Trade(TradeRow),
@@ -134,35 +175,23 @@ async fn flush(batch: &mut Vec<WriteMsg>, pool: &Pool<ConnectionManager<PgConnec
 /// reconnect from scratch.
 pub async fn run_ws_ingestion(
     ws_url: &str,
+    spacing: Duration,
     market_ids: &[i32],
     symbol_cache: &HashMap<i32, i32>,
     snapshot_interval: Duration,
     tx: &mpsc::Sender<WriteMsg>,
 ) -> Result<()> {
-    let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url)
+    let (ws_stream, _) = tokio::time::timeout(ACK_LIMIT, tokio_tungstenite::connect_async(ws_url))
         .await
+        .wrap_err("WebSocket connection timeout")?
         .wrap_err("connecting to the market-data WebSocket")?;
     info!("connected to the market-data WebSocket");
     let (mut write, mut read) = ws_stream.split();
 
-    // The official Python client sends subscriptions without a delay.
-    // Per-channel pacing added about 17 seconds to each reconnect for 84 markets.
-    for market_id in market_ids {
-        for channel in [
-            format!("order_book/{market_id}"),
-            format!("trade/{market_id}"),
-        ] {
-            let sub = serde_json::json!({"type": "subscribe", "channel": channel});
-            write
-                .send(Message::Text(sub.to_string()))
-                .await
-                .wrap_err_with(|| format!("subscribing to {channel}"))?;
-        }
-    }
-    info!(
-        "sent order_book and trade subscriptions for {} markets",
-        market_ids.len()
-    );
+    let mut subscriptions = Subscriptions::new(market_ids);
+    let mut pace = tokio::time::interval(spacing);
+    pace.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last_frame = Instant::now();
 
     // Fresh on every reconnect: a gap detected against a nonce from a
     // previous connection would be meaningless, since the server just
@@ -175,16 +204,26 @@ pub async fn run_ws_ingestion(
     let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
     keepalive.tick().await; // first tick fires immediately; discard it
 
-    let mut book_check = tokio::time::interval(BOOK_RESUBSCRIBE_INTERVAL);
-    book_check.tick().await; // first tick fires immediately; discard it
+    snapshot_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    keepalive.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            _ = pace.tick(), if !subscriptions.complete() => {
+                if let Some(channel) = subscriptions.next(Instant::now())? {
+                    let sub = serde_json::json!({"type":"subscribe","channel":channel});
+                    write.send(Message::Text(sub.to_string())).await.wrap_err("send subscription")?;
+                }
+            }
+            _ = tokio::time::sleep_until(last_frame+IDLE_LIMIT) => {
+                return Err(eyre!("No frames for {} seconds", IDLE_LIMIT.as_secs()));
+            }
             frame = read.next() => {
                 let Some(frame) = frame else {
                     return Err(eyre!("ws stream ended"));
                 };
                 let frame = frame.wrap_err("ws read error")?;
+                last_frame = Instant::now();
                 let text = match frame {
                     Message::Text(t) => t,
                     Message::Close(reason) => return Err(eyre!("ws closed by server: {reason:?}")),
@@ -196,11 +235,18 @@ pub async fn run_ws_ingestion(
                 let ty = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
                 // Errors need not carry a `type`; a failed subscription must be visible.
-                if value.get("error").is_some() {
-                    error!("ws error frame: {text}");
-                } else if ty.ends_with("order_book") {
+                if let Some(err) = value.get("error") {
+                    return Err(eyre!("WebSocket server error: {err}"));
+                }
+                let ack = ty.strip_prefix("subscribed/");
+                let subscribed = ack.is_some();
+                if let Some(kind) = ack {
+                    let channel = value["channel"].as_str().ok_or_else(|| eyre!("Missing channel"))?;
+                    subscriptions.acknowledge(kind,channel)?;
+                }
+                if matches!(ty, "subscribed/order_book" | "update/order_book") {
                     handle_orderbook_frame(value, symbol_cache, &mut markets, tx).await?;
-                } else if ty.ends_with("trade") {
+                } else if matches!(ty,"subscribed/trade" | "update/trade") {
                     handle_trade_frame(value, symbol_cache, tx).await?;
                 } else if ty == "ping" {
                     // Defensive: matches the reference Python SDK's
@@ -215,6 +261,9 @@ pub async fn run_ws_ingestion(
                 } else {
                     debug!("unhandled ws frame type {ty:?}: {text}");
                 }
+                if subscribed && subscriptions.complete() {
+                    info!(markets=market_ids.len(), first_market=market_ids[0], "All book and trade channels confirmed");
+                }
             }
             _ = snapshot_timer.tick() => {
                 write_periodic_snapshots(&markets, symbol_cache, tx).await?;
@@ -222,39 +271,14 @@ pub async fn run_ws_ingestion(
             _ = keepalive.tick() => {
                 write.send(Message::Ping(Vec::new())).await.wrap_err("sending keepalive ping")?;
             }
-            _ = book_check.tick() => {
-                let missing = missing_books(market_ids, &markets);
-                if !missing.is_empty() {
-                    warn!("no order_book snapshot for market_ids {missing:?}; resubscribing");
-                    for market_id in missing {
-                        let channel = format!("order_book/{market_id}");
-                        for ty in ["unsubscribe", "subscribe"] {
-                            let sub = serde_json::json!({"type": ty, "channel": channel});
-                            write
-                                .send(Message::Text(sub.to_string()))
-                                .await
-                                .wrap_err_with(|| format!("sending {ty} for {channel}"))?;
-                        }
-                    }
-                }
-            }
         }
     }
-}
-
-/// Subscribed markets that have no book in this connection yet.
-pub fn missing_books(market_ids: &[i32], markets: &HashMap<i32, MarketBook>) -> Vec<i32> {
-    market_ids
-        .iter()
-        .copied()
-        .filter(|id| !markets.contains_key(id))
-        .collect()
 }
 
 /// The book, nonce and source timestamp of one market in the current connection.
 pub struct MarketBook {
     pub nonce: i64,
-    pub source_time: DateTime<Utc>,
+    pub source_time: Option<DateTime<Utc>>,
     pub book: Book,
 }
 
@@ -270,6 +294,9 @@ async fn write_periodic_snapshots(
         let symbol = *symbol_cache
             .get(market_id)
             .ok_or_else(|| eyre!("book for unknown market_id {market_id}"))?;
+        if market.source_time.is_none() {
+            continue;
+        }
         let row = book_snapshot_row(symbol, market)?;
         tx.send(WriteMsg::Orderbook(row))
             .await
@@ -281,7 +308,9 @@ async fn write_periodic_snapshots(
 
 pub fn book_snapshot_row(symbol: i32, market: &MarketBook) -> Result<OrderbookMessageRow> {
     Ok(OrderbookMessageRow {
-        time: market.source_time,
+        time: market
+            .source_time
+            .ok_or_else(|| eyre!("No exchange time for symbol {symbol}"))?,
         symbol,
         message_type: "snapshot".to_string(),
         sequence: Some(market.nonce),
@@ -307,7 +336,10 @@ async fn handle_orderbook_frame(
         return Ok(());
     };
 
-    let row = apply_orderbook_message(symbol, market_id, parsed, markets)?;
+    let Some(row) = apply_orderbook_message(symbol, market_id, parsed, markets)? else {
+        info!(market_id, "Empty book. No exchange update yet.");
+        return Ok(());
+    };
     tx.send(WriteMsg::Orderbook(row))
         .await
         .map_err(|_| eyre!("writer_task channel closed"))
@@ -321,14 +353,24 @@ pub fn apply_orderbook_message(
     market_id: i32,
     message: OrderBookWsMessage,
     markets: &mut HashMap<i32, MarketBook>,
-) -> Result<OrderbookMessageRow> {
+) -> Result<Option<OrderbookMessageRow>> {
     match message {
         OrderBookWsMessage::Subscribed {
             last_updated_at,
             order_book,
             ..
         } => {
-            let source_time = micros_to_datetime(last_updated_at)?;
+            // A never-used market has no exchange timestamp. Keep its zero
+            // nonce in memory and wait for its first real update.
+            if last_updated_at.is_none()
+                && (order_book.nonce != 0
+                    || order_book.begin_nonce != 0
+                    || !order_book.asks.is_empty()
+                    || !order_book.bids.is_empty())
+            {
+                return Err(eyre!("Missing timestamp for market {market_id}"));
+            }
+            let source_time = last_updated_at.map(micros_to_datetime).transpose()?;
             let book = Book::from_snapshot(&order_book.bids, &order_book.asks)
                 .wrap_err_with(|| format!("building book for market_id {market_id}"))?;
             markets.insert(
@@ -339,7 +381,9 @@ pub fn apply_orderbook_message(
                     book,
                 },
             );
-            orderbook_row(symbol, "snapshot", None, last_updated_at, &order_book)
+            last_updated_at
+                .map(|time| orderbook_row(symbol, "snapshot", None, time, &order_book))
+                .transpose()
         }
         OrderBookWsMessage::Update {
             last_updated_at,
@@ -359,7 +403,10 @@ pub fn apply_orderbook_message(
                 ));
             }
             let source_time = micros_to_datetime(last_updated_at)?;
-            if source_time < market.source_time {
+            if market
+                .source_time
+                .is_some_and(|previous| source_time < previous)
+            {
                 return Err(eyre!(
                     "order_book source time moved backwards for market_id {market_id}"
                 ));
@@ -369,7 +416,9 @@ pub fn apply_orderbook_message(
                 .apply_delta(&order_book.bids, &order_book.asks)
                 .wrap_err_with(|| format!("applying delta for market_id {market_id}"))?;
             market.nonce = order_book.nonce;
-            market.source_time = source_time;
+            if market.source_time.replace(source_time).is_none() {
+                return book_snapshot_row(symbol, market).map(Some);
+            }
             orderbook_row(
                 symbol,
                 "delta",
@@ -377,6 +426,7 @@ pub fn apply_orderbook_message(
                 last_updated_at,
                 &order_book,
             )
+            .map(Some)
         }
     }
 }
@@ -497,6 +547,7 @@ mod tests {
             ),
             &mut markets,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(snap.begin_nonce, None);
         assert_eq!(snap.sequence, Some(10));
@@ -513,6 +564,7 @@ mod tests {
             ),
             &mut markets,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(d.message_type, "delta");
         assert_eq!(d.begin_nonce, Some(10));
@@ -541,6 +593,7 @@ mod tests {
             delta(15, 16, r#"[{"price":"217.70","size":"0"}]"#, "[]"),
             &mut markets,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(next.time, periodic.time);
         assert_eq!(next.begin_nonce, periodic.sequence);
@@ -554,13 +607,29 @@ mod tests {
     }
 
     #[test]
-    fn missing_books_lists_subscribed_markets_without_a_snapshot() {
-        let mut markets = HashMap::new();
-        assert_eq!(missing_books(&[7, 15], &markets), vec![7, 15]);
-        apply_orderbook_message(3, 7, snapshot(10, "[]", "[]"), &mut markets).unwrap();
-        assert_eq!(missing_books(&[7, 15], &markets), vec![15]);
-        // A book of a market outside the subscription list is not a subscribed market.
-        assert_eq!(missing_books(&[15], &markets), vec![15]);
+    fn both_channels_need_a_reply_and_a_silent_trade_expires() {
+        let mut subs = Subscriptions::new(&[7]);
+        let now = Instant::now();
+        assert_eq!(subs.next(now).unwrap().as_deref(), Some("order_book/7"));
+        assert_eq!(subs.next(now).unwrap().as_deref(), Some("trade/7"));
+        assert!(subs.acknowledge("trade", "order_book:7").is_err());
+        subs.acknowledge("order_book", "order_book:7").unwrap();
+        assert!(!subs.complete());
+        assert!(subs.next(now + ACK_LIMIT).is_err());
+        subs.acknowledge("trade", "trade:7").unwrap();
+        assert!(subs.complete());
+    }
+
+    #[test]
+    fn subscription_window_limits_unconfirmed_requests() {
+        let mut subs = Subscriptions::new(&[1, 2, 3, 4, 5]);
+        let now = Instant::now();
+        for _ in 0..MAX_PENDING {
+            assert!(subs.next(now).unwrap().is_some());
+        }
+        assert_eq!(subs.next(now).unwrap(), None);
+        subs.acknowledge("trade", "trade:1").unwrap();
+        assert!(subs.next(now).unwrap().is_some());
     }
 
     #[test]
@@ -598,6 +667,31 @@ mod tests {
         assert_eq!(after.sequence, before.sequence);
         assert_eq!(after.bids, before.bids);
         assert_eq!(after.asks, before.asks);
+    }
+
+    #[test]
+    fn empty_market_waits_for_the_first_timed_update() {
+        let raw = r#"{"channel":"order_book:7","offset":1,"order_book":{"code":0,"asks":[],"bids":[],"offset":1,"nonce":0,"last_updated_at":0,"begin_nonce":0},"timestamp":1798591362336,"type":"subscribed/order_book"}"#;
+        let mut markets = HashMap::new();
+        let bad = raw.replace("\"nonce\":0", "\"nonce\":1");
+        assert!(apply_orderbook_message(3, 7, msg(&bad), &mut markets).is_err());
+        assert!(apply_orderbook_message(3, 7, msg(raw), &mut markets)
+            .unwrap()
+            .is_none());
+        assert!(book_snapshot_row(3, &markets[&7]).is_err());
+        let first = apply_orderbook_message(
+            3,
+            7,
+            delta(0, 1, r#"[{"price":"1","size":"2"}]"#, "[]"),
+            &mut markets,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(first.message_type, "snapshot");
+        assert_eq!(first.begin_nonce, None);
+        assert_eq!(first.sequence, Some(1));
+        assert_eq!(first.time.timestamp_micros(), 1790015233367999);
+        assert_eq!(first.bids[0]["size"], "2");
     }
 
     #[test]

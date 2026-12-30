@@ -1,6 +1,5 @@
 use chrono::{DateTime, Utc};
 use color_eyre::eyre::Result;
-use diesel::OptionalExtension;
 use diesel::prelude::*;
 use diesel::r2d2::{ConnectionManager, Pool};
 use funding::PerpMarket;

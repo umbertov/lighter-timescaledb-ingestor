@@ -18,7 +18,8 @@ use tracing::{error, info};
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-const RECONNECT_DELAY: Duration = Duration::from_millis(2000);
+const GROUP_SIZE: usize = 32;
+const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const WRITE_CHANNEL_CAPACITY: usize = 1024;
 
 #[derive(Parser, Debug)]
@@ -147,54 +148,58 @@ async fn main() -> Result<()> {
     let market_ids: Vec<i32> = active_market_ids;
     info!("loaded {} markets for WS ingestion", market_ids.len());
 
-    let perp_markets =
+    let mut perp_markets =
         lighter_timescaledb_rs::load_perp_markets(&mut conn).wrap_err("loading perp markets")?;
+    perp_markets.retain(|market| market_ids.contains(&market.lighter_market_id));
+    drop(conn);
 
     let pool = lighter_timescaledb_rs::establish_postgres_connection_pool(&database_url)
         .wrap_err("establishing connection pool")?;
     let (tx, rx) = mpsc::channel::<WriteMsg>(WRITE_CHANNEL_CAPACITY);
-    tokio::spawn(ws::writer_task(rx, pool.clone()));
+    let writer = tokio::spawn(ws::writer_task(rx, pool.clone()));
 
     let funding_api_url = args.api_url.clone();
-    tokio::spawn(async move {
-        let result = funding::run_funding_poller(
-            funding_api_url,
-            perp_markets,
-            pool,
-            backfill_start,
-            Duration::from_secs(poll_interval_secs),
-        )
-        .await;
-        if let Err(e) = result {
-            error!(error = ?e, "funding poller failed; exiting");
-            std::process::exit(1);
-        }
-    });
+    let funding = tokio::spawn(funding::run_funding_poller(
+        funding_api_url,
+        perp_markets,
+        pool,
+        backfill_start,
+        Duration::from_secs(poll_interval_secs),
+    ));
 
-    loop {
-        if let Err(e) = ws::run_ws_ingestion(
-            &args.ws_url,
-            &market_ids,
-            &symbol_cache,
-            snapshot_interval,
-            &tx,
-        )
-        .await
-        {
-            error!(
-                error = ?e,
-                reconnect_delay_ms = RECONNECT_DELAY.as_millis(),
-                "WebSocket session failed; reconnecting"
-            );
-            tokio::time::sleep(RECONNECT_DELAY).await;
+    // Stagger the sockets. Each group owns its books and its reconnect delay.
+    let groups = market_ids.chunks(GROUP_SIZE);
+    let spacing = ws::SUBSCRIBE_SPACING * groups.len() as u32;
+    let url = &args.ws_url;
+    let cache = &symbol_cache;
+    let sender = &tx;
+    let sessions = futures::future::join_all(groups.enumerate().map(|(index, ids)| async move {
+        tokio::time::sleep(ws::SUBSCRIBE_SPACING * index as u32).await;
+        let mut delay = RECONNECT_DELAY;
+        loop {
+            let start = tokio::time::Instant::now();
+            let result = ws::run_ws_ingestion(url, spacing, ids, cache, snapshot_interval, sender).await;
+            if start.elapsed() >= Duration::from_secs(180) {
+                delay = RECONNECT_DELAY;
+            }
+            error!(group = index, error = ?result, retry_secs = delay.as_secs(), "Market data socket stopped");
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(90));
         }
+    }));
+    tokio::select! {
+        result = writer => Err(eyre!("The database writer stopped: {result:?}")),
+        result = funding => Err(eyre!("The funding task stopped: {result:?}")),
+        _ = sessions => Err(eyre!("All market data sockets stopped")),
     }
 }
 
 /// Fetches every market from `/api/v1/orderBooks` and upserts it into the
 /// `symbols` table, keyed by Lighter's own `market_id`.
 async fn sync_symbols(api_url: &str, conn: &mut PgConnection) -> Result<Vec<i32>> {
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()?;
     let resp: OrderBooksResponse = http
         .get(format!("{api_url}/api/v1/orderBooks"))
         .send()
@@ -239,10 +244,8 @@ async fn sync_symbols(api_url: &str, conn: &mut PgConnection) -> Result<Vec<i32>
     })?;
 
     info!("synced {} markets from {api_url}", resp.order_books.len());
-    // The orderBooks endpoint lists only the markets that are live now. Use
-    // its market ids for the WS subscriptions, not every row in the symbols
-    // table, so a delisted market that is still in the database is not
-    // resubscribed on every reconnect.
+    // The catalog can include inactive markets with empty books. Only
+    // subscribe to listed IDs. The database also retains delisted markets.
     Ok(resp
         .order_books
         .iter()

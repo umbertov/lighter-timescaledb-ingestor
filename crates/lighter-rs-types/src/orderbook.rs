@@ -34,9 +34,8 @@ pub enum OrderBookWsMessage {
         /// `"order_book:{market_id}"` -- use [`OrderBookWsMessage::market_id`]
         /// rather than parsing this directly.
         channel: String,
-        /// Unix microseconds, exchange-side. Not in either SDK -- confirmed
-        /// present on every captured payload.
-        last_updated_at: i64,
+        /// Exchange time in microseconds. A new empty book has no update time.
+        last_updated_at: Option<i64>,
         order_book: OrderBookSideLevels,
     },
     #[serde(rename = "update/order_book")]
@@ -104,7 +103,7 @@ mod tests {
         };
         assert_eq!(order_book.asks[0].price, "2750.29");
         assert_eq!(order_book.nonce, 2180232924);
-        assert_eq!(*last_updated_at, 1790015233367788);
+        assert_eq!(*last_updated_at, Some(1790015233367788));
     }
 
     #[test]
